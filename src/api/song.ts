@@ -62,6 +62,36 @@ export const songUrl = (
   });
 };
 
+/** 解锁地址复用时长 */
+const UNLOCK_REUSE_TTL = 30_000;
+/** 本地代理地址 */
+const UNLOCK_PROXY_ORIGIN = "http://127.0.0.1:1145";
+/** 网易自家 CDN，直连不改写 */
+const NETEASE_CDN_RE = /music\.126\.net|music\.163\.com/;
+
+type UnlockUrlResult = { code: number; url?: string };
+
+const unlockRequestCache = new Map<
+  number,
+  { promise: Promise<UnlockUrlResult>; expireAt: number }
+>();
+
+/** 从返回值里取地址 */
+const readUnlockUrl = (value: unknown): string | undefined => {
+  if (typeof value === "string" && value) return value;
+  if (value && typeof value === "object") {
+    const url = (value as { url?: unknown }).url;
+    if (typeof url === "string" && url) return url;
+  }
+  return undefined;
+};
+
+/** 第三方音源走本地代理，规避 CORS */
+const wrapUnlockUrl = (url: string) => {
+  if (NETEASE_CDN_RE.test(url)) return url;
+  return `${UNLOCK_PROXY_ORIGIN}/music/proxy?url=${url}`;
+};
+
 // 获取解锁歌曲 URL
 export const unlockSongUrl = (
   id: number,
@@ -70,12 +100,54 @@ export const unlockSongUrl = (
   songName?: string,
   artist?: string,
 ) => {
-  const params = server === SongUnlockServer.NETEASE ? { id } : { keyword, songName, artist };
-  return request({
-    baseURL: "/api/unblock",
-    url: `/${server}`,
-    params: { ...params, noCookie: true },
-  });
+  if (isElectron) {
+    const params = server === SongUnlockServer.NETEASE ? { id } : { keyword, songName, artist };
+    return request({
+      baseURL: "/api/unblock",
+      url: `/${server}`,
+      params: { ...params, noCookie: true },
+    });
+  }
+
+  // 同曲 30 秒内复用同一请求，避免重复匹配
+  const now = Date.now();
+  const cachedRequest = unlockRequestCache.get(id);
+  if (cachedRequest && cachedRequest.expireAt > now) return cachedRequest.promise;
+
+  const promise = request({
+    baseURL: "/api/netease",
+    url: "/song/url/match",
+    params: { id, noCookie: true },
+  })
+    .then((res) => {
+      const rawUrl = readUnlockUrl(res?.proxyUrl) || readUnlockUrl(res?.data);
+      return rawUrl ? { code: 200, url: wrapUnlockUrl(rawUrl) } : { code: 503, url: undefined };
+    })
+    // 内置源不稳定时回退官方接口解灰
+    .then(async (result: UnlockUrlResult) => {
+      if (result.url) return result;
+      try {
+        const fallback = await request({
+          baseURL: "/api/netease",
+          url: "/song/url/v1",
+          params: { id, level: "exhigh", unblock: "true", noCookie: true },
+        });
+        const item = Array.isArray(fallback?.data) ? fallback.data[0] : fallback?.data;
+        const rawUrl = readUnlockUrl(item);
+        if (rawUrl) return { code: 200, url: wrapUnlockUrl(rawUrl) };
+      } catch (error) {
+        console.warn("解灰回退失败", error);
+      }
+      return result;
+    });
+
+  const entry = { promise, expireAt: now + UNLOCK_REUSE_TTL };
+  unlockRequestCache.set(id, entry);
+  window.setTimeout(() => {
+    if (unlockRequestCache.get(id) === entry) unlockRequestCache.delete(id);
+  }, UNLOCK_REUSE_TTL);
+
+  return promise;
 };
 
 // 获取歌曲歌词

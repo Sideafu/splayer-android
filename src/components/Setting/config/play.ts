@@ -812,13 +812,13 @@ export const usePlaySettings = (): SettingConfig => {
       {
         title: "音乐解锁",
         tags: [{ text: "Beta", type: "warning" }],
-        show: isElectron,
+        show: isElectron || isCapacitorAndroid,
         items: [
           {
             key: "useSongUnlock",
             label: "音乐解锁",
             type: "switch",
-            description: "在无法正常播放时进行替换，可能会与原曲不符",
+            description: "官方音源不可用时替换为第三方音源，可能与原曲不一致，请注意版权风险",
             value: computed({
               get: () => settingStore.useSongUnlock,
               set: (v) => (settingStore.useSongUnlock = v),
@@ -831,6 +831,8 @@ export const usePlaySettings = (): SettingConfig => {
             description: "配置歌曲解锁的音源顺序或是否启用",
             buttonLabel: "配置",
             action: openSongUnlockManager,
+            // Android 仅内置源生效，无需调整顺序
+            show: isElectron,
             disabled: computed(() => !settingStore.useSongUnlock),
           },
         ],

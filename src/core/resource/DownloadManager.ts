@@ -10,6 +10,7 @@ import { getPlayerInfoObj } from "@/utils/format";
 import { LyricProcessor, type LyricProcessorOptions, type LyricResult } from "./LyricProcessor";
 import { albumDetail } from "@/api/album";
 import { AndroidDownload } from "@/plugins/androidDownload";
+import type { SongUnlockServer } from "@/core/player/SongManager";
 
 const albumArtistCache = new Map<number, string[] | Promise<string[]>>();
 const MAX_ALBUM_ARTIST_CACHE_SIZE = 100;
@@ -324,11 +325,16 @@ class SongDownloadStrategy implements DownloadStrategy {
     const isRestricted = this.song.free === 1 || this.song.free === 4 || this.song.free === 8;
     const canUseUnlock = !isRestricted || isVipUser;
 
-    if (this.settingStore.useUnlockForDownload && canUseUnlock) {
+    if (
+      this.settingStore.useUnlockForDownload &&
+      canUseUnlock &&
+      (isElectron || isCapacitorAndroid)
+    ) {
       try {
-        const servers = this.settingStore.songUnlockServer
-          .filter((s) => s.enabled)
-          .map((s) => s.key);
+        // Android 走内置解灰，只请求一次
+        const servers: SongUnlockServer[] = isElectron
+          ? this.settingStore.songUnlockServer.filter((s) => s.enabled).map((s) => s.key)
+          : ["netease" as SongUnlockServer];
         const artist =
           (Array.isArray(this.song.artists)
             ? this.song.artists.map((a) => a.name).join(" & ")

@@ -358,5 +358,21 @@ void SendMessageToNodeChannel(const char* channelName, const char* message) {
   channel->queueMessage(messageCopy);
 }
 
-// Register the native module at libnode startup
-NAPI_MODULE_X(cordova_bridge, Init, NULL, NM_F_LINKED)
+// Node 18 的 NAPI_MODULE_X 会丢弃 flags，改为手工注册以保持 linked 行为
+// 字段序对应 Node 18 的 napi_module，类型不符时聚合初始化会编译失败
+static napi_module cordova_bridge_module = {
+  NAPI_MODULE_VERSION,
+  NM_F_LINKED,
+  __FILE__,
+  Init,
+  "cordova_bridge",
+  NULL,
+  {0},
+};
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+__attribute__((constructor)) static void register_cordova_bridge() {
+  napi_module_register(&cordova_bridge_module);
+}
+#pragma GCC diagnostic pop

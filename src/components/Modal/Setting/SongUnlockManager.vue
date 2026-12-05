@@ -3,7 +3,10 @@
     <n-alert title="免责声明" type="info">
       本功能仅作为测试使用，资源来自网络，若侵犯到您的权益，请及时联系我们删除
     </n-alert>
-    <div ref="sortableRef" class="sortable-list">
+    <n-alert v-if="isCapacitorAndroid" title="Android 说明" type="warning" style="margin-top: 12px">
+      Android 端通过内置解锁服务匹配音源，暂不支持调整音源顺序
+    </n-alert>
+    <div v-show="!isCapacitorAndroid" ref="sortableRef" class="sortable-list">
       <n-card
         v-for="item in settingStore.songUnlockServer"
         :key="item.key"
@@ -25,6 +28,7 @@
 
 <script setup lang="ts">
 import { useSettingStore } from "@/stores";
+import { isCapacitorAndroid } from "@/utils/env";
 import { useSortable } from "@vueuse/integrations/useSortable";
 import type { Options } from "sortablejs";
 

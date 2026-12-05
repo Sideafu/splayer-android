@@ -1,0 +1,261 @@
+name: Android Manual Build
+
+# 仅手动触发，用于按需构建并验证内嵌 Node 18 运行时
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "构建类型（debug 免签名，release 需配置签名 secrets）"
+        required: true
+        default: debug
+        type: choice
+        options:
+          - debug
+          - release
+      abi:
+        description: "目标 ABI（all 构建三个，耗时约为单 ABI 的三倍）"
+        required: true
+        default: arm64-v8a
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+          - all
+      create_release:
+        description: "是否创建 GitHub Release（默认仅上传 artifact）"
+        required: true
+        default: false
+        type: boolean
+      release_tag:
+        description: "可选：Release tag，留空自动使用 v版本号"
+        required: false
+        type: string
+
+run-name: 手动构建 ${{ inputs.build_type }} / ${{ inputs.abi }} by @${{ github.actor }}
+
+permissions:
+  contents: write
+
+# 同一分支重复触发时取消旧任务，避免并发占用 runner
+concurrency:
+  group: android-manual-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      NODE_VERSION: "24"
+      JAVA_VERSION: "21"
+      PNPM_VERSION: "10.28.1"
+      ANDROID_API_LEVEL: "36"
+      ANDROID_BUILD_TOOLS: "36.0.0"
+      ANDROID_NDK_VERSION: "27.0.12077973"
+      ANDROID_CMAKE_VERSION: "3.22.1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android packages
+        shell: bash
+        run: |
+          set +o pipefail
+          yes | sdkmanager --licenses > /dev/null
+          set -o pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-${ANDROID_API_LEVEL}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "cmake;${ANDROID_CMAKE_VERSION}"
+
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Prepare Android local.properties
+        shell: bash
+        run: |
+          cat > android/local.properties <<EOF
+          sdk.dir=${ANDROID_SDK_ROOT}
+          ndk.dir=${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}
+          EOF
+
+      - name: Prepare env file
+        shell: bash
+        run: |
+          if [ ! -f .env ] && [ -f .env.example ]; then
+            cp .env.example .env
+          fi
+
+      - name: Validate signing secrets
+        if: ${{ inputs.build_type == 'release' }}
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || { echo "缺少 secret: ANDROID_KEYSTORE_BASE64"; exit 1; }
+          test -n "$KEYSTORE_PASSWORD" || { echo "缺少 secret: ANDROID_KEYSTORE_PASSWORD"; exit 1; }
+          test -n "$KEY_ALIAS" || { echo "缺少 secret: ANDROID_KEY_ALIAS"; exit 1; }
+          test -n "$KEY_PASSWORD" || { echo "缺少 secret: ANDROID_KEY_PASSWORD"; exit 1; }
+
+      - name: Prepare Android signing files
+        if: ${{ inputs.build_type == 'release' }}
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p android/app
+          echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+          cat > android/key.properties <<EOF
+          storeFile=release.keystore
+          storePassword=${KEYSTORE_PASSWORD}
+          keyAlias=${KEY_ALIAS}
+          keyPassword=${KEY_PASSWORD}
+          EOF
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # 构建前确认内嵌运行时已是 Node 18，避免拿到旧缓存
+      - name: Verify embedded Node runtime
+        shell: bash
+        run: |
+          HEADER="node_modules/nodejs-mobile-cordova/libs/android/libnode/include/node/node_version.h"
+          test -f "$HEADER" || { echo "::error::未找到内嵌 Node 头文件"; exit 1; }
+          MAJOR=$(grep -oP 'NODE_MAJOR_VERSION \K\d+' "$HEADER")
+          echo "内嵌 Node 主版本: ${MAJOR}"
+          if [ "${MAJOR}" != "18" ]; then
+            echo "::error::内嵌 Node 版本不是 18，运行时替换未生效"
+            exit 1
+          fi
+          echo "运行时 ABI:"
+          ls -1 node_modules/nodejs-mobile-cordova/libs/android/libnode/bin/
+
+      - name: Build web assets
+        run: pnpm build:web
+
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+
+      - name: Build embedded Android API bundle
+        run: pnpm build:android:node
+
+      - name: Prepare embedded Android assets
+        run: pnpm prepare:android:embedded
+
+      - name: Build APK
+        shell: bash
+        run: |
+          chmod +x android/gradlew
+          cd android
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            TASK=assembleRelease
+          else
+            TASK=assembleDebug
+          fi
+          if [ "${{ inputs.abi }}" = "all" ]; then
+            ./gradlew "${TASK}"
+          else
+            ./gradlew "${TASK}" -Pandroid.injected.build.abi=${{ inputs.abi }}
+          fi
+
+      - name: Collect APKs
+        id: collect
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          BUILD_TYPE="${{ inputs.build_type }}"
+          if [ "$BUILD_TYPE" = "release" ]; then
+            APK_DIR="android/app/build/outputs/apk/release"
+          else
+            APK_DIR="android/app/build/outputs/apk/debug"
+          fi
+
+          mkdir -p out
+          if [ "${{ inputs.abi }}" = "all" ]; then
+            ABIS=(arm64-v8a armeabi-v7a x86_64)
+          else
+            ABIS=("${{ inputs.abi }}")
+          fi
+
+          FOUND=0
+          for abi in "${ABIS[@]}"; do
+            for name in "app-${abi}-${BUILD_TYPE}.apk" "app-${abi}-${BUILD_TYPE}-unsigned.apk"; do
+              if [ -f "${APK_DIR}/${name}" ]; then
+                DST="out/SFA-${BUILD_TYPE}-${VERSION}-${abi}.apk"
+                cp "${APK_DIR}/${name}" "${DST}"
+                sha256sum "${DST}" > "${DST}.sha256"
+                FOUND=$((FOUND + 1))
+                break
+              fi
+            done
+          done
+
+          if [ "${FOUND}" -eq 0 ]; then
+            echo "::error::未找到 APK，请检查构建日志"
+            ls -la "${APK_DIR}" || true
+            exit 1
+          fi
+
+          echo "count=${FOUND}" >> "$GITHUB_OUTPUT"
+          ls -lh out
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SFA-manual-${{ inputs.build_type }}-${{ inputs.abi }}-${{ github.run_number }}
+          path: |
+            out/*.apk
+            out/*.sha256
+          retention-days: 14
+
+      - name: Create GitHub Release
+        if: ${{ inputs.create_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || format('manual-{0}', github.run_number) }}
+          name: SPlayer for Android 手动构建 ${{ inputs.build_type }} ${{ inputs.abi }} #${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: false
+          prerelease: true
+          files: |
+            out/*.apk
+            out/*.sha256
+          body: |
+            手动触发的 Android 构建产物。
+
+            - 构建类型：`${{ inputs.build_type }}`
+            - 目标 ABI：`${{ inputs.abi }}`
+            - 内嵌 Node 运行时：18.20.4
+            - 触发者：@${{ github.actor }}
+            - 提交：${{ github.sha }}

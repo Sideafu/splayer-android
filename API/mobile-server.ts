@@ -65,6 +65,106 @@ const getHeaderValue = (value: string | string[] | undefined) => {
   return Array.isArray(value) ? value[0] : value;
 };
 
+/** 代理超时 */
+const PROXY_TIMEOUT_MS = 30_000;
+/** 代理透传的响应头 */
+const PROXY_PASS_HEADERS = ["content-type", "content-length", "content-range", "accept-ranges"];
+
+const setProxyCorsHeaders = (response: ServerResponse) => {
+  // 音频标签以 anonymous 方式请求，固定放开来源
+  response.removeHeader("Access-Control-Allow-Credentials");
+  response.removeHeader("Vary");
+  response.setHeader("Access-Control-Allow-Origin", "*");
+  response.setHeader("Access-Control-Allow-Headers", ALLOWED_HEADERS);
+  response.setHeader("Access-Control-Allow-Methods", "GET,OPTIONS");
+};
+
+/** 判断环回、私网、链路本地地址 */
+const isBlockedHost = (hostname: string) => {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
+  if (host.includes(":")) {
+    return host === "::1" || host === "::" || /^(fe80|fc|fd)/.test(host);
+  }
+  if (/^(0\.|127\.|10\.|169\.254\.|192\.168\.)/.test(host)) return true;
+  return /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+};
+
+const sendProxyError = (response: ServerResponse, statusCode: number, message: string) => {
+  response.statusCode = statusCode;
+  response.setHeader("Content-Type", "application/json; charset=utf-8");
+  response.end(JSON.stringify({ error: message }));
+};
+
+/** 透传第三方音源，供音频播放与下载使用 */
+const handleMusicProxy = (
+  request: IncomingMessage,
+  response: ServerResponse,
+  query: Record<string, unknown>,
+) => {
+  setProxyCorsHeaders(response);
+
+  const rawUrl = String(query.url || "");
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(rawUrl);
+  } catch {
+    console.error("[music-proxy] 地址无效", rawUrl);
+    sendProxyError(response, 400, "无效的代理地址");
+    return;
+  }
+
+  if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+    console.error("[music-proxy] 协议不允许", targetUrl.protocol);
+    sendProxyError(response, 400, "不支持的协议");
+    return;
+  }
+
+  if (isBlockedHost(targetUrl.hostname)) {
+    console.error("[music-proxy] 目标地址被拒绝", targetUrl.hostname);
+    sendProxyError(response, 403, "目标地址不允许");
+    return;
+  }
+
+  const headers: Record<string, string> = {
+    "user-agent": getHeaderValue(request.headers["user-agent"]) || "SPlayer-Android",
+  };
+  // 透传分段请求头，音频拖动依赖
+  const range = getHeaderValue(request.headers["range"]);
+  if (range) headers["range"] = range;
+
+  const client = targetUrl.protocol === "https:" ? https : http;
+  const upstream = client.request(targetUrl, { method: "GET", headers }, (upstreamResponse) => {
+    response.statusCode = upstreamResponse.statusCode || 502;
+    PROXY_PASS_HEADERS.forEach((key) => {
+      const value = getHeaderValue(upstreamResponse.headers[key]);
+      if (value) response.setHeader(key, value);
+    });
+    if (!response.hasHeader("accept-ranges")) response.setHeader("Accept-Ranges", "bytes");
+    upstreamResponse.pipe(response);
+    upstreamResponse.on("error", (error) => {
+      console.error("[music-proxy] 上游响应异常", rawUrl, error);
+      response.destroy();
+    });
+  });
+
+  upstream.setTimeout(PROXY_TIMEOUT_MS, () => {
+    console.error("[music-proxy] 上游响应超时", rawUrl);
+    upstream.destroy();
+    if (!response.headersSent) sendProxyError(response, 502, "上游响应超时");
+    else response.end();
+  });
+
+  upstream.on("error", (error) => {
+    console.error("[music-proxy] 请求失败", rawUrl, error);
+    if (!response.headersSent) sendProxyError(response, 502, "上游请求失败");
+    else response.destroy();
+  });
+
+  upstream.end();
+};
+
 const getApiErrorStatus = (status?: number) => {
   return typeof status === "number" && status >= 400 && status < 600 ? status : 500;
 };
@@ -318,6 +418,11 @@ export const startEmbeddedApiServer = async () => {
 
     if (pathname === "/api/netease" || pathname.startsWith("/api/netease/")) {
       await handleNeteaseRoute(pathname, query, body, request, response);
+      return;
+    }
+
+    if (pathname === "/music/proxy") {
+      handleMusicProxy(request, response, query);
       return;
     }
 

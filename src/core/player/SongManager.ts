@@ -389,9 +389,11 @@ class SongManager {
       return { id: songId, url: undefined };
     }
 
-    // 获取音源列表
+    // 获取音源列表；Android/Web 走内置解灰，不区分音源
     let servers: SongUnlockServer[] = [];
-    if (specificSource && specificSource !== "auto") {
+    if (!isElectron) {
+      servers = [SongUnlockServer.NETEASE];
+    } else if (specificSource && specificSource !== "auto") {
       servers = [specificSource as SongUnlockServer];
     } else {
       servers = settingStore.songUnlockServer
@@ -421,8 +423,10 @@ class SongManager {
       if (r.status === "fulfilled" && r.value.success) {
         const unlockUrl = r.value?.result?.url;
         // 解锁成功后，触发下载
-        this.rememberAndroidAudioUrl(songId, unlockUrl);
-        this.triggerCacheDownload(songId, unlockUrl);
+        if (unlockUrl) {
+          this.rememberAndroidAudioUrl(songId, unlockUrl);
+          this.triggerCacheDownload(songId, unlockUrl);
+        }
         // 推断音质
         let quality = QualityType.HQ;
         if (unlockUrl && (unlockUrl.includes(".flac") || unlockUrl.includes(".wav"))) {
@@ -532,7 +536,7 @@ class SongManager {
       const songId = nextSong.type === "radio" ? nextSong.dj?.id : nextSong.id;
       if (!songId) return;
       // 是否可解锁
-      const canUnlock = isElectron && nextSong.type !== "radio" && settingStore.useSongUnlock;
+      const canUnlock = nextSong.type !== "radio" && settingStore.useSongUnlock;
       // 先请求官方地址
       const { url: officialUrl, isTrial, quality } = await this.getOnlineUrl(songId, false);
       if (token !== this.prefetchToken) return;
@@ -662,7 +666,7 @@ class SongManager {
     // 在线获取
     try {
       // 是否可解锁
-      const canUnlock = isElectron && song.type !== "radio" && settingStore.useSongUnlock;
+      const canUnlock = song.type !== "radio" && settingStore.useSongUnlock;
 
       // 如果指定了非官方源，直接走解锁流程
       if (forceSource && forceSource !== "auto") {

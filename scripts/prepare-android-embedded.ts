@@ -57,7 +57,7 @@ const inflateLibnodeBinaries = async (targetRoot: string) => {
   const abiDirs = await realpath(path.join(targetRoot, "libnode", "bin")).catch(() => "");
   if (!abiDirs) return;
 
-  for (const abi of ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]) {
+  for (const abi of ["arm64-v8a", "armeabi-v7a", "x86_64"]) {
     const gzPath = path.join(targetRoot, "libnode", "bin", abi, "libnode.so.gz");
     const soPath = path.join(targetRoot, "libnode", "bin", abi, "libnode.so");
     const gzBuffer = await readFile(gzPath);

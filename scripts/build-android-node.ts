@@ -104,13 +104,17 @@ const copyRuntimePackage = async (packageName: string, searchFromPackageJsonPath
   await rm(path.join(packageTargetRoot, "node_modules"), { recursive: true, force: true });
   await transpileJavaScriptTree(packageTargetRoot);
 
-  const runtimeDeps = new Set([
-    ...Object.keys(packageJson.dependencies ?? {}),
-    ...Object.keys(packageJson.optionalDependencies ?? {}),
-  ]);
-
-  for (const dependencyName of runtimeDeps) {
+  for (const dependencyName of Object.keys(packageJson.dependencies ?? {})) {
     await copyRuntimePackage(dependencyName, packageJsonPath);
+  }
+
+  // 可选依赖缺失时仅告警，不中断构建
+  for (const dependencyName of Object.keys(packageJson.optionalDependencies ?? {})) {
+    try {
+      await copyRuntimePackage(dependencyName, packageJsonPath);
+    } catch (error) {
+      console.warn(`跳过可选依赖 ${dependencyName}:`, error);
+    }
   }
 };
 
@@ -123,7 +127,7 @@ await build({
   bundle: true,
   format: "cjs",
   platform: "node",
-  target: ["es2019"],
+  target: ["es2022"],
   sourcemap: false,
   minify: false,
   plugins: [
@@ -164,13 +168,17 @@ const neteaseApiPackageJson = JSON.parse(await readFile(neteaseApiPackageJsonPat
   dependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
 };
-const neteaseApiRuntimeDeps = new Set([
-  ...Object.keys(neteaseApiPackageJson.dependencies ?? {}),
-  ...Object.keys(neteaseApiPackageJson.optionalDependencies ?? {}),
-]);
-
-for (const dependencyName of neteaseApiRuntimeDeps) {
+for (const dependencyName of Object.keys(neteaseApiPackageJson.dependencies ?? {})) {
   await copyRuntimePackage(dependencyName, neteaseApiPackageJsonPath);
+}
+
+// 可选依赖缺失时仅告警，不中断构建
+for (const dependencyName of Object.keys(neteaseApiPackageJson.optionalDependencies ?? {})) {
+  try {
+    await copyRuntimePackage(dependencyName, neteaseApiPackageJsonPath);
+  } catch (error) {
+    console.warn(`跳过可选依赖 ${dependencyName}:`, error);
+  }
 }
 
 await writeFile(
