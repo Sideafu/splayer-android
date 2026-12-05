@@ -76,8 +76,11 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
           cache: gradle
 
+      # 新版 cmdline-tools 已移除废弃的 tools 包，必须覆盖默认 packages
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
 
       - name: Install Android packages
         shell: bash
