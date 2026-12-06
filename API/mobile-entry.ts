@@ -8,6 +8,17 @@ mkdirSync(embeddedTmpDir, { recursive: true });
 process.env["TMPDIR"] = embeddedTmpDir;
 // 直接覆盖函数，避免 os.tmpdir() 缓存旧路径
 os.tmpdir = () => embeddedTmpDir;
+
+// libnode 无 ICU，TextDecoder 不支持 fatal 选项，统一降级
+const NativeTextDecoder = globalThis.TextDecoder;
+if (NativeTextDecoder) {
+  globalThis.TextDecoder = class extends NativeTextDecoder {
+    constructor(label?: string, options?: { fatal?: boolean; ignoreBOM?: boolean }) {
+      super(label, options?.fatal ? { ...options, fatal: false } : options);
+    }
+  } as unknown as typeof TextDecoder;
+}
+
 console.log("[embedded-api] tmpdir =", os.tmpdir());
 
 process.env["SP_API_PORT"] = process.env["SP_API_PORT"] || "1145";

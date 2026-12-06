@@ -137,6 +137,19 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # 构建前确认内嵌运行时是 Node 18，避免用旧运行库出包
+      - name: Verify embedded Node runtime
+        shell: bash
+        run: |
+          HEADER="node_modules/nodejs-mobile-cordova/libs/android/libnode/include/node/node_version.h"
+          test -f "$HEADER" || { echo "::error::未找到内嵌 Node 头文件"; exit 1; }
+          MAJOR=$(grep -oP 'NODE_MAJOR_VERSION \K\d+' "$HEADER")
+          echo "内嵌 Node 主版本: ${MAJOR}"
+          if [ "${MAJOR}" != "18" ]; then
+            echo "::error::内嵌 Node 版本不是 18，运行时替换未生效"
+            exit 1
+          fi
+
       - name: Build web assets
         run: pnpm build:web
 

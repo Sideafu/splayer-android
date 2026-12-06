@@ -9,7 +9,7 @@ const DEFAULT_AMLL_DB_SERVER =
   process.env["SP_AMLL_DB_SERVER"] || "https://amlldb.bikonoo.com/ncm-lyrics/%s.ttml";
 const ALLOWED_ORIGINS = ["https://localhost", "capacitor://localhost"];
 const ALLOWED_HEADERS =
-  "Content-Type, Authorization, X-Requested-With, Accept, Origin, X-SPlayer-Cookie";
+  "Content-Type, Authorization, X-Requested-With, Accept, Origin, X-SPlayer-Cookie, Range";
 const EMBEDDED_API_READY_EVENT = "embedded-api-ready";
 
 type ApiFunction = (params: Record<string, unknown>) => Promise<{ body?: unknown } | unknown>;
@@ -65,8 +65,10 @@ const getHeaderValue = (value: string | string[] | undefined) => {
   return Array.isArray(value) ? value[0] : value;
 };
 
-/** 代理超时 */
+/** 代理响应头超时 */
 const PROXY_TIMEOUT_MS = 30_000;
+/** 代理拉流空闲超时，过小会中断慢速长音频 */
+const PROXY_STREAM_TIMEOUT_MS = 120_000;
 /** 代理透传的响应头 */
 const PROXY_PASS_HEADERS = ["content-type", "content-length", "content-range", "accept-ranges"];
 
@@ -102,6 +104,7 @@ const handleMusicProxy = (
   request: IncomingMessage,
   response: ServerResponse,
   query: Record<string, unknown>,
+  redirectsLeft = 3,
 ) => {
   setProxyCorsHeaders(response);
 
@@ -136,7 +139,23 @@ const handleMusicProxy = (
 
   const client = targetUrl.protocol === "https:" ? https : http;
   const upstream = client.request(targetUrl, { method: "GET", headers }, (upstreamResponse) => {
-    response.statusCode = upstreamResponse.statusCode || 502;
+    const status = upstreamResponse.statusCode || 502;
+    const location = getHeaderValue(upstreamResponse.headers["location"]);
+    // 跟随重定向，避免播放器拿到无 CORS 头的真实节点
+    if (status >= 300 && status < 400 && location && redirectsLeft > 0) {
+      upstreamResponse.resume();
+      try {
+        const nextUrl = new URL(location, targetUrl).toString();
+        handleMusicProxy(request, response, { url: nextUrl }, redirectsLeft - 1);
+      } catch (error) {
+        console.error("[music-proxy] 重定向地址无效", location, error);
+        sendProxyError(response, 502, "重定向地址无效");
+      }
+      return;
+    }
+    response.statusCode = status;
+    // 已拿到响应头，放宽空闲超时避免长音频被中断
+    upstream.setTimeout(PROXY_STREAM_TIMEOUT_MS);
     PROXY_PASS_HEADERS.forEach((key) => {
       const value = getHeaderValue(upstreamResponse.headers[key]);
       if (value) response.setHeader(key, value);
@@ -390,14 +409,17 @@ export const startEmbeddedApiServer = async () => {
       return;
     }
 
+    const url = new URL(request.url, `http://${DEFAULT_HOST}:${DEFAULT_PORT}`);
+    const pathname = url.pathname.replace(/\/+$/, "") || "/";
+
     if (request.method === "OPTIONS") {
+      // 代理路径固定放开来源，否则音频分段预检会被拦
+      if (pathname === "/music/proxy") setProxyCorsHeaders(response);
       response.statusCode = 204;
       response.end();
       return;
     }
 
-    const url = new URL(request.url, `http://${DEFAULT_HOST}:${DEFAULT_PORT}`);
-    const pathname = url.pathname.replace(/\/+$/, "") || "/";
     const query = Object.fromEntries(url.searchParams.entries());
     const rawBody = request.method === "POST" ? await readRequestBody(request) : "";
     const body = parseBody(rawBody, request.headers["content-type"]);

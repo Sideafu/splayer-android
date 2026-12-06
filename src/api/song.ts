@@ -66,8 +66,6 @@ export const songUrl = (
 const UNLOCK_REUSE_TTL = 30_000;
 /** 本地代理地址 */
 const UNLOCK_PROXY_ORIGIN = "http://127.0.0.1:1145";
-/** 网易自家 CDN，直连不改写 */
-const NETEASE_CDN_RE = /music\.126\.net|music\.163\.com/;
 
 type UnlockUrlResult = { code: number; url?: string };
 
@@ -86,10 +84,10 @@ const readUnlockUrl = (value: unknown): string | undefined => {
   return undefined;
 };
 
-/** 第三方音源走本地代理，规避 CORS */
+/** 音频以 anonymous 模式加载，统一走本地代理规避 CORS */
 const wrapUnlockUrl = (url: string) => {
-  if (NETEASE_CDN_RE.test(url)) return url;
-  return `${UNLOCK_PROXY_ORIGIN}/music/proxy?url=${url}`;
+  // 服务端用 searchParams 自动解码，这里必须编码，否则 & 会截断参数
+  return `${UNLOCK_PROXY_ORIGIN}/music/proxy?url=${encodeURIComponent(url)}`;
 };
 
 // 获取解锁歌曲 URL
@@ -123,6 +121,11 @@ export const unlockSongUrl = (
       const rawUrl = readUnlockUrl(res?.proxyUrl) || readUnlockUrl(res?.data);
       return rawUrl ? { code: 200, url: wrapUnlockUrl(rawUrl) } : { code: 503, url: undefined };
     })
+    // match 报错时也要进入回退
+    .catch((error) => {
+      console.warn("解灰 match 失败", error);
+      return { code: 503, url: undefined } as UnlockUrlResult;
+    })
     // 内置源不稳定时回退官方接口解灰
     .then(async (result: UnlockUrlResult) => {
       if (result.url) return result;
@@ -143,6 +146,14 @@ export const unlockSongUrl = (
 
   const entry = { promise, expireAt: now + UNLOCK_REUSE_TTL };
   unlockRequestCache.set(id, entry);
+  // 失败结果不缓存，避免 30 秒内无法重试
+  void promise
+    .then((result) => {
+      if (result.code !== 200 && unlockRequestCache.get(id) === entry) {
+        unlockRequestCache.delete(id);
+      }
+    })
+    .catch(() => {});
   window.setTimeout(() => {
     if (unlockRequestCache.get(id) === entry) unlockRequestCache.delete(id);
   }, UNLOCK_REUSE_TTL);

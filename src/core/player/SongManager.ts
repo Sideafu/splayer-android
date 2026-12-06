@@ -344,8 +344,8 @@ class SongManager {
         return { id, url: cachedUrl, isTrial, quality };
       }
     }
-    // 缓存对应音质音乐
-    if (finalUrl) {
+    // 缓存对应音质音乐；试听地址不缓存，避免解灰路径误判为已解锁
+    if (finalUrl && !isTrial) {
       this.rememberAndroidAudioUrl(id, finalUrl);
       this.triggerCacheDownload(id, finalUrl, quality);
     }

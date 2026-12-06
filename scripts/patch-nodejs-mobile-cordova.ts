@@ -291,7 +291,9 @@ const installNodeRuntime = async () => {
     try {
       nodeRuntimeDir = await downloadNodeRuntime();
     } catch (error) {
-      console.log("获取 Node 18 运行时失败，跳过运行时替换：", error);
+      console.error("获取 Node 18 运行时失败：", error);
+      // 拿不到运行时就不能出包，否则会用 Node 12 运行库构建
+      process.exitCode = 1;
       return;
     }
   }
