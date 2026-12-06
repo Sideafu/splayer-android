@@ -160,6 +160,17 @@ await rm(vendorOutDir, { recursive: true, force: true });
 await cp(neteaseApiRoot, vendorOutDir, { recursive: true });
 await rm(path.join(vendorOutDir, "node_modules"), { recursive: true, force: true });
 await transpileJavaScriptTree(vendorOutDir);
+
+// Android 无 /tmp，兜底改写匿名 token 目录到应用可写路径
+const vendorMainPath = path.join(vendorOutDir, "main.js");
+const vendorMainSource = await readFile(vendorMainPath, "utf8");
+const patchedVendorMain = vendorMainSource.replace(
+  /const tmpPath = require\((['"])os\1\)\.tmpdir\(\);/,
+  "const tmpPath = process.env.TMPDIR || __dirname;",
+);
+if (patchedVendorMain !== vendorMainSource) {
+  await writeFile(vendorMainPath, patchedVendorMain, "utf8");
+}
 await rm(vendorNodeModulesOutDir, { recursive: true, force: true });
 await mkdir(vendorNodeModulesOutDir, { recursive: true });
 
