@@ -16,6 +16,8 @@ const copiedRuntimePackages = new Set<string>();
 const builtinModuleSet = new Set(
   builtinModules.flatMap((name) => [name, name.replace(/^node:/, "")]),
 );
+// 这些包虽是内置模块名，但依赖方以带斜杠形式强制走真实包解析
+const forcedRuntimePackages = new Set(["punycode", "string_decoder"]);
 
 const transpileJavaScriptTree = async (rootPath: string) => {
   const stack = [rootPath];
@@ -82,7 +84,7 @@ const resolveDependencyPackageJsonPath = async (
 };
 
 const copyRuntimePackage = async (packageName: string, searchFromPackageJsonPath: string) => {
-  if (builtinModuleSet.has(packageName)) return;
+  if (builtinModuleSet.has(packageName) && !forcedRuntimePackages.has(packageName)) return;
   if (copiedRuntimePackages.has(packageName)) return;
 
   const packageJsonPath = await resolveDependencyPackageJsonPath(
