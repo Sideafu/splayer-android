@@ -9,7 +9,10 @@ android.applicationVariants.all { variant ->
                 include '**/*.apk'
             }.files
             if (apks.isEmpty()) {
-                throw new GradleException("未找到 ${variant.name} 安装包，无法验证原生运行库")
+                // 打印实际目录内容，便于定位打包输出路径
+                def apkDir = layout.buildDirectory.dir("outputs/apk/${variant.dirName}").get().asFile
+                def listing = apkDir.exists() ? (apkDir.list() ?: []).join(", ") : "目录不存在"
+                throw new GradleException("未找到 ${variant.name} 安装包，无法验证原生运行库（${apkDir}：${listing}）")
             }
             apks.each { apk ->
                 new ZipFile(apk).withCloseable { archive ->

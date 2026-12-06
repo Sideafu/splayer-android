@@ -9,6 +9,8 @@ lerna-debug.log*
 task.md
 
 node_modules
+.cache/
+.pnpm-store/
 .DS_Store
 dist
 dist-ssr
