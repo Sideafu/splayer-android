@@ -324,6 +324,12 @@ public final class AudioCacheProvider {
    */
   @NonNull
   public static String resolveCacheKey(@NonNull Uri uri) {
+    return resolveCacheKey(uri, 0);
+  }
+
+  /** depth 防代理地址自嵌套导致递归 */
+  @NonNull
+  private static String resolveCacheKey(@NonNull Uri uri, int depth) {
     String scheme = uri.getScheme();
     if (scheme != null && scheme.startsWith("file")) {
       // 本地文件：直接用 path（不会进缓存，但 cacheKey 仍要求非空）
@@ -331,6 +337,17 @@ public final class AudioCacheProvider {
     }
     String path = uri.getPath();
     if (path == null) path = "";
+    // 本地代理：用被代理的真实地址算 key，否则每次解灰换签名都会 miss
+    if (depth < 3 && path.endsWith("/music/proxy")) {
+      String inner = uri.getQueryParameter("url");
+      if (inner != null && !inner.isEmpty()) {
+        try {
+          return resolveCacheKey(Uri.parse(inner), depth + 1);
+        } catch (Exception e) {
+          // 解析失败回退通用逻辑
+        }
+      }
+    }
     Matcher m = AUDIO_FILE_PATTERN.matcher(path);
     if (m.find()) {
       // 前缀 aud: 表示“从 URL 提取的音频文件名”；早期版本使用 ncm:，重命名后一次性 cache miss，可接受。

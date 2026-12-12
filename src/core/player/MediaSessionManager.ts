@@ -501,7 +501,17 @@ class MediaSessionManager {
   }
 
   public updatePlaybackStatus(isPlaying: boolean) {
-    if (isCapacitorAndroid) return;
+    if (isCapacitorAndroid) {
+      // 非原生引擎时由 JS 驱动通知栏，原生引擎交给 ExoPlayer 自己更新
+      if (useAudioManager().engineType !== "android-native") {
+        this.throttledSyncAndroidRemoteState(
+          isPlaying,
+          Math.max(0, Math.round(useStatusStore().currentTime)),
+          Math.max(0, Math.round(useStatusStore().duration)),
+        );
+      }
+      return;
+    }
     if (this.shouldUseNativeMedia()) {
       sendMediaPlayState(isPlaying ? "Playing" : "Paused");
     }

@@ -3,14 +3,15 @@ import request from "@/utils/request";
 /**
  * 获取歌单详情
  * @param {number} id - 歌单 id
+ * @param {boolean} noCookie - 是否携带登录态，私有歌单必须为 false
  */
-export const playlistDetail = (id: number, noCookie: boolean = true) => {
+export const playlistDetail = (id: number, noCookie: boolean = false) => {
   return request({
     url: "/playlist/detail",
     params: {
       id,
       s: 0, // 去除返回收藏者
-      ...(noCookie ? { noCookie: true } : {}), // 去除返回 privileges
+      ...(noCookie ? { noCookie: true } : {}), // 未登录时跳过登录态
       timestamp: Date.now(),
     },
   });

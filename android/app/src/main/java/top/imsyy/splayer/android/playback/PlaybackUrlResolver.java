@@ -33,8 +33,14 @@ public final class PlaybackUrlResolver {
   /** 失败 songId 短期负缓存窗口（毫秒）：跨多次 prefetch 周期同一首失败时避免持续打上游 /song/url 接口。 */
   private static final long NEGATIVE_CACHE_TTL_MS = 30_000L;
 
+  /** 解灰地址缓存窗口（毫秒）：三方 CDN 签名通常有时效，过期后重新匹配。 */
+  private static final long UNLOCK_CACHE_TTL_MS = 10 * 60_000L;
+
   /** 2 线程：避免「播放刚起 + 用户立刻 NEXT」被串行。上游接口有节流，不宜调高。 */
   private final ExecutorService executor = Executors.newFixedThreadPool(2);
+
+  /** 用户主动切歌 / 错误恢复专用，避免被后台 prefetch 排队堵住 */
+  private final ExecutorService urgentExecutor = Executors.newFixedThreadPool(2);
 
   /** cacheKey("songId:level") → URL。level 不同 → 文件/码率/endpoint 都可能不同，必须分键。 */
   private final LinkedHashMap<String, String> cache =
@@ -151,6 +157,9 @@ public final class PlaybackUrlResolver {
       synchronized (negativeCache) {
         negativeCache.clear();
       }
+      synchronized (unlockCache) {
+        unlockCache.clear();
+      }
     }
   }
 
@@ -162,6 +171,9 @@ public final class PlaybackUrlResolver {
     }
     synchronized (negativeCache) {
       negativeCache.entrySet().removeIf(entry -> entry.getKey().startsWith(prefix));
+    }
+    synchronized (unlockCache) {
+      unlockCache.remove(songId);
     }
   }
 
@@ -297,11 +309,26 @@ public final class PlaybackUrlResolver {
       }
     }
 
+    // 官方接口无地址时走解灰，避免 Java 自解析把灰歌直接判失败
+    // 官方完全没拿到业务响应（网络故障）时不重试解灰，避免无谓等待
+    boolean unlocked = false;
+    if (resolvedUrl == null && hadBusinessResponse) {
+      resolvedUrl = readUnlockCache(songId);
+      if (resolvedUrl == null) {
+        resolvedUrl = resolveUnlockedUrl(baseUrl, songId);
+        // 只有新解析出的地址才写缓存，命中不续期，避免签名过期后仍复用
+        if (resolvedUrl != null) putUnlockCache(songId, resolvedUrl);
+      }
+      if (resolvedUrl != null) unlocked = true;
+    }
+
     if (resolvedUrl != null) {
-      synchronized (cache) {
-        cache.put(originalCacheKey, resolvedUrl);
-        cache.put(cacheKey, resolvedUrl);
-        cache.put(songId + ":" + resolvedLevel, resolvedUrl);
+      if (!unlocked) {
+        synchronized (cache) {
+          cache.put(originalCacheKey, resolvedUrl);
+          cache.put(cacheKey, resolvedUrl);
+          cache.put(songId + ":" + resolvedLevel, resolvedUrl);
+        }
       }
       synchronized (negativeCache) {
         negativeCache.remove(originalCacheKey);
@@ -310,7 +337,8 @@ public final class PlaybackUrlResolver {
       }
       return resolvedUrl;
     }
-    if (hadBusinessResponse) {
+    // 解灰也失败才记负缓存，且网络故障不记
+    if (hadBusinessResponse && !hadNetworkFailure) {
       synchronized (negativeCache) {
         negativeCache.put(originalCacheKey, System.currentTimeMillis());
         negativeCache.put(cacheKey, System.currentTimeMillis());
@@ -319,21 +347,168 @@ public final class PlaybackUrlResolver {
     return null;
   }
 
+  /** 解灰结果有过期时间，避免三方 CDN 签名失效后一直播坏链 */
+  private static final class UnlockEntry {
+    final String url;
+    final long expireAt;
+
+    UnlockEntry(String url, long expireAt) {
+      this.url = url;
+      this.expireAt = expireAt;
+    }
+  }
+
+  /** 解灰缓存：songId → 代理地址（带 TTL） */
+  private final LinkedHashMap<Long, UnlockEntry> unlockCache =
+      new LinkedHashMap<Long, UnlockEntry>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Long, UnlockEntry> eldest) {
+          return size() > CACHE_SIZE;
+        }
+      };
+
+  /** 读解灰缓存 */
+  @Nullable
+  private String readUnlockCache(long songId) {
+    synchronized (unlockCache) {
+      UnlockEntry entry = unlockCache.get(songId);
+      if (entry == null) return null;
+      if (entry.expireAt <= System.currentTimeMillis()) {
+        unlockCache.remove(songId);
+        return null;
+      }
+      return entry.url;
+    }
+  }
+
+  /** 写解灰缓存 */
+  private void putUnlockCache(long songId, String url) {
+    synchronized (unlockCache) {
+      unlockCache.put(songId, new UnlockEntry(url, System.currentTimeMillis() + UNLOCK_CACHE_TTL_MS));
+    }
+  }
+
   /**
-   * 在内部线程池上异步解析 songId 的播放 URL，结果通过回调返回（运行在池线程，调用方自行 post 主线程）。
+   * 官方接口拿不到地址时走解灰：/song/url/match 匹配第三方源，再包本地代理供 ExoPlayer 播放。
+   * 与前端 unlockSongUrl 保持一致，两条请求都不带登录态。
    *
-   * <p>用于 NEXT/PREV 等需要立即播放的场景，避免共享 PlaybackManager 单线程 networkExecutor 与 favorite 请求互锁，同时享用
-   * inFlight 去重 + cache 命中。
+   * @return 可直接播放的代理地址；失败返 null
+   */
+  @Nullable
+  private static String resolveUnlockedUrl(String baseUrl, long songId) {
+    String raw = matchUnlockedUrl(baseUrl, songId);
+    // 内置源不稳定时回退官方接口解灰，与前端保持一致
+    if (raw == null) {
+      raw = matchUnblockFallback(baseUrl, songId);
+    }
+    if (raw == null) return null;
+
+    try {
+      URL api = new URL(baseUrl);
+      int port = api.getPort();
+      String origin =
+          port > 0
+              ? api.getProtocol() + "://" + api.getHost() + ":" + port
+              : api.getProtocol() + "://" + api.getHost();
+      // 与前端一致走代理：统一处理 302 与分段请求
+      String encoded = URLEncoder.encode(raw, StandardCharsets.UTF_8.name()).replace("+", "%20");
+      return origin + "/music/proxy?url=" + encoded;
+    } catch (Exception e) {
+      Log.w(TAG, "resolveUnlockedUrl build proxy failed songId=" + songId, e);
+      return null;
+    }
+  }
+
+  /** 调 /song/url/match 匹配第三方音源 */
+  @Nullable
+  private static String matchUnlockedUrl(String baseUrl, long songId) {
+    HttpURLConnection connection = null;
+    try {
+      String endpoint =
+          baseUrl + "/song/url/match?id=" + songId + "&timestamp=" + System.currentTimeMillis();
+      connection = openJsonConnection(endpoint);
+      if (connection.getResponseCode() != HttpURLConnection.HTTP_OK) return null;
+
+      JSONObject root = new JSONObject(readBody(connection));
+      String raw = root.optString("proxyUrl", "");
+      if (raw.isEmpty() || "null".equals(raw)) {
+        Object data = root.opt("data");
+        if (data instanceof JSONObject) {
+          raw = ((JSONObject) data).optString("url", "");
+        } else if (data instanceof String) {
+          raw = (String) data;
+        }
+      }
+      return raw.isEmpty() || "null".equals(raw) ? null : raw;
+    } catch (Exception e) {
+      Log.w(TAG, "matchUnlockedUrl failed songId=" + songId, e);
+      return null;
+    } finally {
+      if (connection != null) connection.disconnect();
+    }
+  }
+
+  /** 回退 /song/url/v1?unblock=true */
+  @Nullable
+  private static String matchUnblockFallback(String baseUrl, long songId) {
+    HttpURLConnection connection = null;
+    try {
+      String endpoint =
+          baseUrl
+              + "/song/url/v1?id="
+              + songId
+              + "&level=exhigh&unblock=true&timestamp="
+              + System.currentTimeMillis();
+      connection = openJsonConnection(endpoint);
+      if (connection.getResponseCode() != HttpURLConnection.HTTP_OK) return null;
+
+      JSONObject root = new JSONObject(readBody(connection));
+      JSONArray data = root.optJSONArray("data");
+      if (data == null || data.length() == 0) return null;
+      JSONObject first = data.optJSONObject(0);
+      if (first == null) return null;
+      String raw = first.optString("url", "");
+      return raw.isEmpty() || "null".equals(raw) ? null : raw;
+    } catch (Exception e) {
+      Log.w(TAG, "matchUnblockFallback failed songId=" + songId, e);
+      return null;
+    } finally {
+      if (connection != null) connection.disconnect();
+    }
+  }
+
+  /** 打开 JSON 请求连接 */
+  private static HttpURLConnection openJsonConnection(String endpoint) throws Exception {
+    HttpURLConnection connection = (HttpURLConnection) new URL(endpoint).openConnection();
+    try {
+      connection.setRequestMethod("GET");
+      connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
+      connection.setReadTimeout(READ_TIMEOUT_MS);
+      connection.setRequestProperty("Accept", "application/json");
+      connection.connect();
+      return connection;
+    } catch (Exception e) {
+      // 连接失败时主动释放，调用方拿不到对象无法 disconnect
+      connection.disconnect();
+      throw e;
+    }
+  }
+
+  /**
+   * 用户主动切歌 / 错误恢复用独立线程池，避免被后台 prefetch 排队堵住。
+   *
+   * <p>解析结果通过回调返回（运行在池线程，调用方自行 post 主线程）。
    *
    * @param songId 待解析的 songId
    * @param callback 解析回调（参数为 URL 或 null）
    */
-  public void submitResolve(long songId, @Nullable java.util.function.Consumer<String> callback) {
+  public void submitResolveUrgent(
+      long songId, @Nullable java.util.function.Consumer<String> callback) {
     if (songId <= 0) {
       if (callback != null) callback.accept(null);
       return;
     }
-    executor.submit(
+    urgentExecutor.submit(
         () -> {
           String url = resolveSync(songId);
           if (callback != null) callback.accept(url);

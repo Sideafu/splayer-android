@@ -1281,7 +1281,7 @@ public final class PlaybackManager {
     final PlaybackQueue.Track target = next;
     // 自增 token：用户连点 NEXT 时旧 token 失效，回调直接丢弃，防止旧 URL 覆盖新播放
     final long myToken = resolveTokenCounter.incrementAndGet();
-    urlResolver.submitResolve(
+    urlResolver.submitResolveUrgent(
         songId,
         url ->
             mainHandler.post(
@@ -1392,10 +1392,11 @@ public final class PlaybackManager {
     long positionMs = Math.max(0L, getPositionMs());
     TrackMetadata metadataSnapshot = currentMetadata.copy();
     boolean likedSnapshot = liked;
+    final String beforeSource = currentSource;
     Log.w(TAG, "native recover playback error code=" + error.errorCode + " songId=" + songId);
     final long myToken = resolveTokenCounter.incrementAndGet();
     urlResolver.clear(songId);
-    urlResolver.submitResolve(
+    urlResolver.submitResolveUrgent(
         songId,
         url ->
             mainHandler.post(
@@ -1424,8 +1425,11 @@ public final class PlaybackManager {
                   updateNotification();
                   emitPlaybackState(true);
                   emitProgressChanged();
-                  nativeRecoverySongId = 0L;
-                  nativeRecoveryAttempts = 0;
+                  // 解析回同一地址说明恢复无意义，保留计数避免死循环
+                  if (!url.equals(beforeSource)) {
+                    nativeRecoverySongId = 0L;
+                    nativeRecoveryAttempts = 0;
+                  }
                   prefetchUpcomingUrls();
                 }));
     return true;

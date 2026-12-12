@@ -11,6 +11,7 @@ task.md
 node_modules
 .cache/
 .pnpm-store/
+*.tsbuildinfo
 .DS_Store
 dist
 dist-ssr

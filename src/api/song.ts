@@ -1,4 +1,5 @@
 import { isElectron } from "@/utils/env";
+import { EMBEDDED_API_ORIGIN } from "@/utils/embeddedApi";
 import { defaultAMLLDbServer, songLevelData } from "@/utils/meta";
 import { SongUnlockServer } from "@/core/player/SongManager";
 import { useSettingStore } from "@/stores";
@@ -65,7 +66,7 @@ export const songUrl = (
 /** 解锁地址复用时长 */
 const UNLOCK_REUSE_TTL = 30_000;
 /** 本地代理地址 */
-const UNLOCK_PROXY_ORIGIN = "http://127.0.0.1:1145";
+const UNLOCK_PROXY_ORIGIN = EMBEDDED_API_ORIGIN;
 
 type UnlockUrlResult = { code: number; url?: string };
 
@@ -116,6 +117,8 @@ export const unlockSongUrl = (
     baseURL: "/api/netease",
     url: "/song/url/match",
     params: { id, noCookie: true },
+    // 解灰会并发打多个三方源，禁止重试放大请求量
+    "axios-retry": { retries: 0 },
   })
     .then((res) => {
       const rawUrl = readUnlockUrl(res?.proxyUrl) || readUnlockUrl(res?.data);
@@ -134,6 +137,7 @@ export const unlockSongUrl = (
           baseURL: "/api/netease",
           url: "/song/url/v1",
           params: { id, level: "exhigh", unblock: "true", noCookie: true },
+          "axios-retry": { retries: 0 },
         });
         const item = Array.isArray(fallback?.data) ? fallback.data[0] : fallback?.data;
         const rawUrl = readUnlockUrl(item);

@@ -99,6 +99,23 @@ const sendProxyError = (response: ServerResponse, statusCode: number, message: s
   response.end(JSON.stringify({ error: message }));
 };
 
+/** 三方 CDN 需要的来源头映射 */
+const REFERER_RULES: Array<[string, string]> = [
+  ["kuwo.cn", "https://www.kuwo.cn/"],
+  ["kugou.com", "https://www.kugou.com/"],
+  ["qq.com", "https://y.qq.com/"],
+  ["music.163.com", "https://music.163.com/"],
+];
+
+/** 按目标域名取 Referer，未命中返 null */
+const getRefererForHost = (hostname: string): string | null => {
+  const host = hostname.toLowerCase();
+  for (const [suffix, referer] of REFERER_RULES) {
+    if (host === suffix || host.endsWith(`.${suffix}`)) return referer;
+  }
+  return null;
+};
+
 /** 透传第三方音源，供音频播放与下载使用 */
 const handleMusicProxy = (
   request: IncomingMessage,
@@ -133,6 +150,9 @@ const handleMusicProxy = (
   const headers: Record<string, string> = {
     "user-agent": getHeaderValue(request.headers["user-agent"]) || "SPlayer-Android",
   };
+  // 酷我/酷狗 CDN 常校验来源，缺 Referer 会 403
+  const referer = getRefererForHost(targetUrl.hostname);
+  if (referer) headers["referer"] = referer;
   // 透传分段请求头，音频拖动依赖
   const range = getHeaderValue(request.headers["range"]);
   if (range) headers["range"] = range;
@@ -142,8 +162,14 @@ const handleMusicProxy = (
     const status = upstreamResponse.statusCode || 502;
     const location = getHeaderValue(upstreamResponse.headers["location"]);
     // 跟随重定向，避免播放器拿到无 CORS 头的真实节点
-    if (status >= 300 && status < 400 && location && redirectsLeft > 0) {
+    if (status >= 300 && status < 400 && location) {
       upstreamResponse.resume();
+      if (redirectsLeft <= 0) {
+        // 跳转耗尽必须报错，透传 3xx 会让原生播放器直接失败
+        console.error("[music-proxy] 重定向次数过多", rawUrl);
+        sendProxyError(response, 502, "重定向次数过多");
+        return;
+      }
       try {
         const nextUrl = new URL(location, targetUrl).toString();
         handleMusicProxy(request, response, { url: nextUrl }, redirectsLeft - 1);
@@ -160,7 +186,10 @@ const handleMusicProxy = (
       const value = getHeaderValue(upstreamResponse.headers[key]);
       if (value) response.setHeader(key, value);
     });
-    if (!response.hasHeader("accept-ranges")) response.setHeader("Accept-Ranges", "bytes");
+    // 仅上游确实支持分段时才宣称支持，否则播放器 seek 会拿到长度不符的响应
+    if (!response.hasHeader("accept-ranges") && status === 206) {
+      response.setHeader("Accept-Ranges", "bytes");
+    }
     upstreamResponse.pipe(response);
     upstreamResponse.on("error", (error) => {
       console.error("[music-proxy] 上游响应异常", rawUrl, error);
@@ -172,7 +201,8 @@ const handleMusicProxy = (
     console.error("[music-proxy] 上游响应超时", rawUrl);
     upstream.destroy();
     if (!response.headersSent) sendProxyError(response, 502, "上游响应超时");
-    else response.end();
+    // body 已被截断，不能 end 掉声明了完整长度的响应
+    else response.destroy();
   });
 
   upstream.on("error", (error) => {

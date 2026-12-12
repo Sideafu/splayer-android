@@ -116,7 +116,14 @@ public final class PlaybackQueue {
     } else {
       List<Track> copy = new ArrayList<>(tracks.size());
       for (Track t : tracks) {
-        if (t != null) copy.add(t.copy());
+        if (t == null) continue;
+        Track normalized = t.copy();
+        // 新载荷 url 为空时保留旧地址，避免清掉原生刚解灰好的链接
+        if (normalized.url == null || normalized.url.isEmpty()) {
+          String cached = findUrlBySongId(normalized.songId);
+          if (cached != null && !cached.isEmpty()) normalized.url = cached;
+        }
+        copy.add(normalized);
       }
       windowTracks = copy;
       // -1 透传：表示 JS 端尚未确定 current（如列表瞬时清空），不强制视为 0；
